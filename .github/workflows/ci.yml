@@ -28,7 +28,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - name: Install
-        run: uv sync
+        # The provider packages too, so the calls through a stand-in for the
+        # Switchyard gateway are tested, though no test ever calls a real model.
+        run: uv sync --extra models
       - name: Lint
         run: uv run ruff format --check . && uv run ruff check .
       - name: Tests (includes full runs and a crash-and-resume run)

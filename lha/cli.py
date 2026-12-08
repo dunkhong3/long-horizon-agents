@@ -15,8 +15,9 @@
     lha mcp                            an MCP server, so Claude Code can start and follow research
 
 A session can be named by the start of its id. Like just, lha first reads a
-.env file in the working directory, so DATABASE_URL and ANTHROPIC_API_KEY can
-be kept there, while a variable already set in the shell wins.
+.env file in the working directory, so DATABASE_URL, ANTHROPIC_API_KEY and the
+Switchyard gateway's SWITCHYARD_URL and SWITCHYARD_API_KEY can be kept there,
+while a variable already set in the shell wins.
 """
 
 import argparse

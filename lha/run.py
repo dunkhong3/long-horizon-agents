@@ -64,6 +64,7 @@ from lha.db.models import events, sessions, tasks
 from lha.domains import DOMAINS
 from lha.domains.config import find_spec, register
 from lha.domains.config.spec import SpecError, load_spec
+from lha.gateway import adopt_lease, finish_run, gateway_problem, is_gateway_model, start_run, unreachable
 from lha.ids import uuid7
 from lha.machines import advertised_host, is_loopback, local_address, machine_name, machine_of, new_crew
 
@@ -508,14 +509,24 @@ def model_problem(model: str) -> str | None:
 
     Building a real model needs its provider's package (uv sync --extra
     models) and usually an API key in the environment, and it makes no call.
+    A model through the gateway needs the gateway's address and key instead.
     """
     if model == FAKE:
         return None
+    if is_gateway_model(model):
+        return gateway_problem(model)
     try:
         infer_model(model)
     except Exception as e:
         return f"{type(e).__name__}: {e} (a real model needs `uv sync --extra models` and its API key)"
     return None
+
+
+async def gateway_down(model: str) -> str | None:
+    """Why the gateway can't take a run on a model through it, or None, from
+    one question to the gateway, so a run never starts against one that is down
+    or that refuses our key."""
+    return await unreachable() if is_gateway_model(model) else None
 
 
 def print_score(score: Score, sid: UUID, elapsed: float, machines: list[str] | None = None) -> Path:
@@ -561,7 +572,7 @@ async def main(args: argparse.Namespace) -> int:
             print(session)
             return 1
         sid = session.id
-        if problem := model_problem(session.model):
+        if problem := model_problem(session.model) or await gateway_down(session.model):
             print(f"[supervisor] cannot resume on the model {session.model!r}: {problem}")
             return 2
         if args.detach:
@@ -572,7 +583,7 @@ async def main(args: argparse.Namespace) -> int:
         if problem := real_world_problem(args):
             print(f"[supervisor] {problem}")
             return 2
-        if problem := model_problem(args.model):
+        if problem := model_problem(args.model) or await gateway_down(args.model):
             print(f"[supervisor] cannot use the model {args.model!r}: {problem}")
             return 2
         if problem := await fetch_problem(args):
@@ -599,6 +610,9 @@ async def main(args: argparse.Namespace) -> int:
     sup = Supervisor(
         engine, session, workers, deadline=deadline, quiet=args.quiet, machine=args.machine, listen=listen
     )
+    gateway = is_gateway_model(session.model)
+    if gateway:
+        await start_run(engine, session, time_limit(args.max_seconds, session.model))
     await sup.start()
     outcome = "interrupted"
     try:
@@ -616,6 +630,9 @@ async def main(args: argparse.Namespace) -> int:
             return 2
     finally:
         await sup.stop(grace=STOP_GRACE_SECONDS if outcome == "finished" else 0.0)
+        if gateway:
+            # Every process has stopped, so nothing spends through the lease any more.
+            await finish_run(engine, sid)
 
     score = await score_session(engine, sid)
     async with engine.connect() as conn:
@@ -655,9 +672,11 @@ async def join(engine, args: argparse.Namespace) -> int:
             print(problem)
             return code
         await asyncio.sleep(1.0)
-    if problem := model_problem(session.model):
+    if problem := model_problem(session.model) or await gateway_down(session.model):
         print(f"[supervisor] cannot join on the model {session.model!r}: {problem}")
         return 2
+    if is_gateway_model(session.model):
+        await adopt_lease(engine, session.id)  # this machine's calls spend from the home machine's lease
     domain = domain_of(session)
     roles = joined_roles(domain, home=session.home_machine == args.machine)
     workers = {r: n for r, n in worker_counts(domain.roles, args.workers).items() if r in roles}
@@ -770,7 +789,8 @@ def real_world_problem(args: argparse.Namespace) -> str | None:
     if args.model == FAKE:
         return (
             "the fake model only works in a mock world, so --question, --repo and --docs need a real model "
-            "(set ANTHROPIC_API_KEY, or pass --model with a real model's name)"
+            "(set SWITCHYARD_URL and SWITCHYARD_API_KEY or ANTHROPIC_API_KEY, or pass --model with a real "
+            "model's name)"
         )
     if args.question and args.fetch not in FETCH_MODES:
         return f"--fetch (or LHA_FETCH) is 'direct' or 'provider', and not {args.fetch!r}"
@@ -884,8 +904,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--poll", action="store_true", help="poll for work instead of LISTEN/NOTIFY")
     p.add_argument(
         "--model", default=os.environ.get("LHA_MODEL", AUTO),
-        help="'auto' (a real model if ANTHROPIC_API_KEY is set, else the fake one), 'fake', "
-        "or a Pydantic AI model name such as anthropic:claude-sonnet-5-5",
+        help="'auto' (a real model through the Switchyard gateway if one is configured, or straight from "
+        "its provider if ANTHROPIC_API_KEY is set, else the fake one), 'fake', a model through the gateway "
+        "such as switchyard:auto, or a Pydantic AI model name such as anthropic:claude-sonnet-5-5",
     )  # fmt: skip
     p.add_argument("--window", type=int, help="tokens per model call (default: 2000 fake, 32000 real)")
     p.add_argument("--budget", type=float, help="the most a real model may spend, in US dollars (default 5)")

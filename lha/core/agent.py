@@ -32,26 +32,38 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 
-from lha.config import CONTEXT_WINDOW_TOKENS, DEFAULT_REAL_MODEL, FALLBACK_PRICE_PER_MILLION, MODEL_ERROR_RATE
+from lha.config import (
+    CONTEXT_WINDOW_TOKENS,
+    DEFAULT_GATEWAY_MODEL,
+    DEFAULT_REAL_MODEL,
+    FALLBACK_PRICE_PER_MILLION,
+    MODEL_ERROR_RATE,
+    OUTPUT_RESERVE_SHARE,
+)
 from lha.core.context import ContextOverflow, call_limit, estimate_tokens
 from lha.core.schemas import ContextPacket
 from lha.core.tools import ToolBox
 from lha.faults import roll
+from lha.gateway import Gateway, answer_headers, call_settings, charged, gateway_model, is_gateway_model
 
 FAKE = "fake"  # the deterministic scripted model
-AUTO = "auto"  # a real model when a provider key is set, and the fake one otherwise
+AUTO = "auto"  # a real model when a gateway or a provider key is set, and the fake one otherwise
 
 
 def resolve_model(choice: str, env: Mapping[str, str] = os.environ) -> str:
     """The model a session runs on, from --model.
 
-    'auto' picks the default real model when ANTHROPIC_API_KEY is set and the
-    fake one when it isn't, so switching to a real model is setting a key.
-    Tests, CI and the benchmarks ask for 'fake' by name, so a key in the
-    environment never costs them anything.
+    'auto' picks the default model through the Switchyard gateway when one is
+    configured (see lha/gateway.py), the default real model straight from its
+    provider when only ANTHROPIC_API_KEY is set, and the fake one otherwise,
+    so switching to a real model is setting a key. Tests, CI and the
+    benchmarks ask for 'fake' by name, so a key in the environment never
+    costs them anything.
     """
     if choice != AUTO:
         return choice
+    if Gateway.from_env(env) is not None:
+        return DEFAULT_GATEWAY_MODEL
     return DEFAULT_REAL_MODEL if env.get("ANTHROPIC_API_KEY") else FAKE
 
 
@@ -146,12 +158,20 @@ class StepModel(WrapperModel):
     AI rejects it, and a 'fabricated' answer keeps a valid schema but has the
     wrong content (a made-up number or host), so only the coordinator's
     source check can catch it. A real model makes mistakes of its own.
+
+    A call through the Switchyard gateway also carries the attempt's session
+    and the run's lease, and its cost is the one the gateway charged, which
+    the call's event keeps with the gateway's request ID and the model that
+    answered, so the run's labels can find it later (see lha/gateway.py).
     """
 
-    def __init__(self, wrapped: Model, ctx: AgentContext, fabricate: Fabricate | None = None):
+    def __init__(
+        self, wrapped: Model, ctx: AgentContext, fabricate: Fabricate | None = None, gateway: bool = False
+    ):
         super().__init__(wrapped)
         self.ctx = ctx
         self.fabricate = fabricate
+        self.gateway = gateway
 
     async def request(
         self,
@@ -164,7 +184,15 @@ class StepModel(WrapperModel):
             # The attempt's own tool results have filled the window, so the
             # task is too big for one attempt and the coordinator splits it.
             raise ContextOverflow(f"the attempt needs {tokens} tokens")
-        response = await self.wrapped.request(messages, model_settings, model_request_parameters)
+        seen: dict[str, str] = {}
+        if self.gateway:
+            session = f"lha-{self.ctx.task_id}-{self.ctx.attempt}"
+            most = int(self.ctx.window * OUTPUT_RESERVE_SHARE)  # the room a packet leaves for the answer
+            model_settings = call_settings(model_settings, session, self.ctx.task_type, most)  # type: ignore[assignment]
+            with answer_headers() as seen:
+                response = await self.wrapped.request(messages, model_settings, model_request_parameters)
+        else:
+            response = await self.wrapped.request(messages, model_settings, model_request_parameters)
         # A real model may give its answer as JSON text rather than through
         # an output tool, as Claude does when it thinks before answering.
         _, params = self.wrapped.prepare_request(model_settings, model_request_parameters)
@@ -197,7 +225,13 @@ class StepModel(WrapperModel):
         if self.fabricate is None:  # a real model, whose calls cost money
             usage = response.usage
             summary["usage"] = {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens}
-            summary["cost_usd"] = _cost(response)
+            cost = charged(seen)
+            summary["cost_usd"] = _cost(response) if cost is None else cost
+            if seen:
+                summary["gateway"] = {
+                    "request_id": seen.get("x-switchyard-request-id"),
+                    "model": seen.get("x-switchyard-model"),
+                }
         await self.ctx.log("model_call", {**summary, "corrupted": corrupted})
         return response
 
@@ -261,9 +295,12 @@ def packet_in(messages: list[ModelMessage]) -> ContextPacket:
 
 
 def model_for(ctx: AgentContext, policy: Policy, fabricate: Fabricate) -> StepModel:
-    """The fake model by default, or the real one the session asked for."""
+    """The fake model by default, or the real one the session asked for,
+    straight from its provider or through the gateway."""
     if ctx.model == FAKE:
         return StepModel(scripted_model(policy), ctx, fabricate)
+    if is_gateway_model(ctx.model):
+        return StepModel(gateway_model(ctx.model), ctx, gateway=True)
     return StepModel(infer_model(ctx.model), ctx)
 
 

@@ -44,6 +44,10 @@ MAX_POINTERS = 40
 
 # Real models, which are opt-in (see --model).
 DEFAULT_REAL_MODEL = "anthropic:claude-sonnet-5-5"  # what 'auto' picks when ANTHROPIC_API_KEY is set
+# What 'auto' picks when a Switchyard gateway is configured (see lha/gateway.py),
+# which is the gateway's 'economy' policy, the cheapest model whose estimated
+# acceptance clears the app's floor, an estimate our own labels move.
+DEFAULT_GATEWAY_MODEL = "switchyard:economy"
 DEFAULT_BUDGET_USD = 5.0  # what a run on a real model may spend, unless --budget says otherwise
 # US dollars per million input and output tokens for a model Pydantic AI's
 # price list doesn't know, set high on purpose so the budget still holds.
